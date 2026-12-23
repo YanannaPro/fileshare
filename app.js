@@ -1,6 +1,6 @@
 /**
  * 发个东西 - P2P 文件传输工具
- * 版本 v1.3.1
+ * 版本 v1.4.0
  * 包含：XSS 防护、断点安全的暂停/继续、分块回执与流控、OPFS 大文件流式接收、
  *       错误处理、重连机制、浏览器通知
  */
@@ -219,6 +219,7 @@ class FileTransferManager {
       fileName: file.name,
       fileSize: file.size,
       totalChunks,
+      chunkSize: this.CHUNK_SIZE,
       currentChunk: 0,
       // 拷贝一份目标集合：外部清空/切换目标不能影响已经开始的传输
       targets: targets ? new Set(targets) : null,
@@ -243,13 +244,14 @@ class FileTransferManager {
   /**
    * 创建接收任务
    */
-  createReceiveTask(fileId, fileName, fileSize, totalChunks, senderName) {
+  createReceiveTask(fileId, fileName, fileSize, totalChunks, senderName, chunkSize = this.CHUNK_SIZE) {
     const task = {
       direction: 'receive',
       fileId,
       fileName,
       fileSize,
       totalChunks,
+      chunkSize,
       currentChunk: 0,
       chunks: null,
       status: 'receiving',
@@ -283,6 +285,27 @@ class FileTransferManager {
   }
 
   /**
+   * 原生 DataChannel 单条消息有大小上限（Chrome 256KB、Safari 约 64KB）。
+   * 有 sctp.maxMessageSize 时按它收缩分块，避免 256KB 原生块超限。
+   */
+  chooseChunkSize(recipientIds) {
+    let chunkSize = this.CHUNK_SIZE;
+    for (const peerId of recipientIds) {
+      const conn = this.getConnection(peerId);
+      if (!conn) continue;
+      const pc = conn.peerConnection ||
+        (conn._negotiator && conn._negotiator.peerConnection);
+      const max = pc && pc.sctp && typeof pc.sctp.maxMessageSize === 'number'
+        ? pc.sctp.maxMessageSize
+        : 0;
+      if (max > 0) {
+        chunkSize = Math.min(chunkSize, Math.max(16 * 1024, max - 1024));
+      }
+    }
+    return chunkSize;
+  }
+
+  /**
    * 开始/继续发送。先等待接收方 file-ready，收到确认后再发送分块。
    */
   async startSend(fileId) {
@@ -305,6 +328,9 @@ class FileTransferManager {
       return;
     }
 
+    task.chunkSize = this.chooseChunkSize(recipientIds);
+    task.totalChunks = Math.ceil(task.fileSize / task.chunkSize);
+
     task.status = 'waiting';
     for (const peerId of recipientIds) {
       task.recipients.set(peerId, { state: 'waiting', acked: 0, reason: null });
@@ -320,6 +346,7 @@ class FileTransferManager {
       fileName: task.fileName,
       fileSize: task.fileSize,
       totalChunks: task.totalChunks,
+      chunkSize: task.chunkSize,
       senderName: this.app.nickname || '匿名'
     };
 
@@ -556,8 +583,8 @@ class FileTransferManager {
 
         const chunkIndex = task.currentChunk;
         const blob = task.file.slice(
-          chunkIndex * this.CHUNK_SIZE,
-          Math.min((chunkIndex + 1) * this.CHUNK_SIZE, task.fileSize)
+          chunkIndex * task.chunkSize,
+          Math.min((chunkIndex + 1) * task.chunkSize, task.fileSize)
         );
         const arrayBuffer = await blob.arrayBuffer();
 
@@ -588,7 +615,7 @@ class FileTransferManager {
         }
 
         task.currentChunk++;
-        task.sentBytes = Math.min(task.currentChunk * this.CHUNK_SIZE, task.fileSize);
+        task.sentBytes = Math.min(task.currentChunk * task.chunkSize, task.fileSize);
         task.progress = Math.round((task.currentChunk / task.totalChunks) * 100);
         task.lastTransferAt = Date.now();
         this.updateSendProgress(task);
@@ -758,9 +785,11 @@ class FileTransferManager {
     this.reservedFileIds.add(fileId);
 
     try {
+      const chunkSize = data.chunkSize === undefined ? this.CHUNK_SIZE : data.chunkSize;
       const invalid = !Number.isSafeInteger(data.fileSize) || data.fileSize < 0 ||
         !Number.isSafeInteger(data.totalChunks) ||
-        data.totalChunks !== Math.ceil(data.fileSize / this.CHUNK_SIZE);
+        !Number.isSafeInteger(chunkSize) || chunkSize <= 0 || chunkSize > 4 * 1024 * 1024 ||
+        data.totalChunks !== Math.ceil(data.fileSize / chunkSize);
       if (invalid) {
         this.rejectMeta(conn, fileId, data.fileName, 'invalid');
         return;
@@ -797,7 +826,7 @@ class FileTransferManager {
       const fileName = Utils.sanitizeFileName(data.fileName);
       const senderName = typeof data.senderName === 'string' ? data.senderName.slice(0, 40) : '匿名';
       const task = this.createReceiveTask(
-        fileId, fileName, data.fileSize, data.totalChunks, senderName
+        fileId, fileName, data.fileSize, data.totalChunks, senderName, chunkSize
       );
       task.conn = conn;
 
@@ -858,27 +887,25 @@ class FileTransferManager {
       return;
     }
 
-    let blob;
-    if (typeof Blob !== 'undefined' && chunk instanceof Blob) {
-      blob = chunk;
-    } else if (chunk instanceof ArrayBuffer || ArrayBuffer.isView(chunk)) {
-      blob = new Blob([chunk]);
-    } else {
+    const isBlob = typeof Blob !== 'undefined' && chunk instanceof Blob;
+    const isBuffer = chunk instanceof ArrayBuffer || ArrayBuffer.isView(chunk);
+    if (!isBlob && !isBuffer) {
       this.failReceive(task, 'invalid');
       return;
     }
+    const chunkBytes = isBlob ? chunk.size : chunk.byteLength;
 
     const expectedSize = chunkIndex === task.totalChunks - 1
-      ? task.fileSize - chunkIndex * this.CHUNK_SIZE
-      : this.CHUNK_SIZE;
-    if (blob.size !== expectedSize) {
+      ? task.fileSize - chunkIndex * task.chunkSize
+      : task.chunkSize;
+    if (chunkBytes !== expectedSize) {
       this.failReceive(task, 'invalid');
       return;
     }
 
     const index = chunkIndex;
     task.currentChunk = index + 1;
-    task.receivedBytes += blob.size;
+    task.receivedBytes += chunkBytes;
     task.progress = Math.round((task.currentChunk / task.totalChunks) * 100);
     this.updateReceiveProgress(task);
 
@@ -888,7 +915,8 @@ class FileTransferManager {
         .then(async () => {
           if (task.writeError) return;
           try {
-            await writable.write(blob);
+            // 原生二进制可直接交给 OPFS，不再先包一层 Blob 复制
+            await writable.write(chunk);
           } catch (error) {
             task.writeError = error;
             this.failReceive(task, 'write-failed');
@@ -903,7 +931,7 @@ class FileTransferManager {
         });
     } else {
       if (!task.chunks) task.chunks = [];
-      task.chunks[index] = blob;
+      task.chunks[index] = isBlob ? chunk : new Blob([chunk]);
       task.writtenChunks++;
       this.maybeSendReceiveAck(task);
     }
@@ -1233,6 +1261,8 @@ class ConnectionManager {
    */
   handleNewConnection(conn) {
     this.connections.push(conn);
+    this.applyFasterChunking(conn);
+    this.installWireProtocol(conn);
 
     conn.on('open', () => {
       console.log('Connection opened with:', conn.peer);
@@ -1277,8 +1307,8 @@ class ConnectionManager {
       this.app.sendNickname(conn);
     });
 
-    conn.on('data', (data) => {
-      this.app.handleData(data, conn);
+    conn.on('data', (raw) => {
+      this.handleIncomingWireData(conn, raw);
     });
 
     conn.on('close', () => {
@@ -1295,6 +1325,65 @@ class ConnectionManager {
   }
 
   /**
+   * PeerJS 默认把每条消息再拆成约 16KB 的小包。
+   * 文件块已经是 256KB，把这里调到 60KB 能显著减少拆包/拼包次数和内存拷贝；
+   * 60KB 也给 Chrome/Edge/Firefox/Safari 的 DataChannel 消息上限留了余量。
+   */
+  applyFasterChunking(conn) {
+    if (conn && conn.chunker && typeof conn.chunker === 'object') {
+      conn.chunker.chunkedMTU = 60 * 1024;
+    }
+  }
+
+  /**
+   * 绕过 PeerJS 的 BinaryPack 序列化：
+   * - 控制消息用 JSON 字符串发送；
+   * - file-chunk 先发一条 JSON 头（声明下一帧是二进制），紧接着直接发原始 ArrayBuffer。
+   * 同一条 DataChannel 保序，因此下一帧一定是本块的二进制数据。
+   */
+  installWireProtocol(conn) {
+    if (!conn || typeof conn.send !== 'function' || conn.__fileshareWire) return;
+    conn.__fileshareWire = true;
+    const originalSend = conn.send.bind(conn);
+
+    conn.send = (message) => {
+      if (message && message.type === 'file-chunk' && message.chunk != null) {
+        const { chunk, ...header } = message;
+        originalSend(JSON.stringify({ ...header, chunkNext: true }));
+        originalSend(chunk);
+        return;
+      }
+      return originalSend(typeof message === 'string' ? message : JSON.stringify(message));
+    };
+  }
+
+  handleIncomingWireData(conn, raw) {
+    if (typeof raw === 'string') {
+      let data;
+      try {
+        data = JSON.parse(raw);
+      } catch (error) {
+        return;
+      }
+      if (data && data.type === 'file-chunk' && data.chunkNext === true) {
+        conn.__pendingChunkHeader = data;
+        return;
+      }
+      this.app.handleData(data, conn);
+      return;
+    }
+
+    if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
+      const header = conn.__pendingChunkHeader;
+      if (!header) return;
+      conn.__pendingChunkHeader = null;
+      const { chunkNext, ...data } = header;
+      data.chunk = raw;
+      this.app.handleData(data, conn);
+    }
+  }
+
+  /**
    * 连接到房间
    */
   connectToRoom(roomId, timeoutMs = 8000) {
@@ -1308,6 +1397,7 @@ class ConnectionManager {
       try {
         conn = this.peer.connect(roomId, {
           reliable: true,
+          serialization: 'raw',
           metadata: { nickname: this.app.nickname }
         });
         this.handleNewConnection(conn);
@@ -1351,6 +1441,7 @@ class ConnectionManager {
     try {
       const conn = this.peer.connect(deviceId, {
         reliable: true,
+        serialization: 'raw',
         metadata: { nickname: this.app.nickname }
       });
       this.handleNewConnection(conn);
