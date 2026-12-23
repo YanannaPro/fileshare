@@ -1,6 +1,6 @@
 /**
  * 发个东西 - P2P 文件传输工具
- * 版本 v1.3.0
+ * 版本 v1.3.1
  * 包含：XSS 防护、断点安全的暂停/继续、分块回执与流控、OPFS 大文件流式接收、
  *       错误处理、重连机制、浏览器通知
  */
@@ -138,12 +138,12 @@ class FileTransferManager {
   constructor(app) {
     this.app = app;
     this.transfers = new Map(); // 活跃的传输任务
-    this.CHUNK_SIZE = 64 * 1024; // 64KB
+    this.CHUNK_SIZE = 256 * 1024; // 256KB：减少分块/回执/写盘次数，降低 PeerJS 小包开销
     // 无 OPFS 时走内存 Blob 回退，保留 1GB 上限；支持 OPFS 时按磁盘流式接收
     this.MAX_MEMORY_SIZE = 1024 * 1024 * 1024;
     this.MAX_STREAM_FILE_SIZE = 32 * 1024 * 1024 * 1024;
-    this.WINDOW_CHUNKS = 32; // 每个接收方最多 32 块（2MB）未确认，避免灌爆 DataChannel
-    this.ACK_INTERVAL = 8; // 接收方每写入 8 块回执一次
+    this.WINDOW_CHUNKS = 16; // 每个接收方最多 16 块（4MB）未确认，避免灌爆 DataChannel
+    this.ACK_INTERVAL = 8; // 接收方每写入 8 块（2MB）回执一次
     this.MAX_QUEUED_MESSAGES = 64; // PeerJS 内部发送队列保护
     this.READY_TIMEOUT = 15000;
     this.ACK_TIMEOUT = 60000;
@@ -1885,13 +1885,15 @@ class UIController {
       const action = btn.dataset.action;
       const fileId = btn.dataset.id;
       
-      if (action === 'pause') {
+      if (action === 'pause' || action === 'resume') {
         const task = this.app.fileTransfer.transfers.get(fileId);
-        if (task?.status === 'sending') {
+        if (!task) return;
+
+        if (task.status === 'sending') {
           this.app.fileTransfer.pauseTransfer(fileId);
           btn.textContent = '▶️ 继续';
           btn.dataset.action = 'resume';
-        } else if (task?.status === 'paused') {
+        } else if (task.status === 'paused') {
           this.app.fileTransfer.resumeTransfer(fileId);
           btn.textContent = '⏸️ 暂停';
           btn.dataset.action = 'pause';
