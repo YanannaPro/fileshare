@@ -1,7 +1,8 @@
 /**
- * 发个东西 - 局域网传输工具
- * 优化版本 v1.2.0
- * 包含：错误处理、重连机制、内存优化、暂停/继续、浏览器通知
+ * 发个东西 - P2P 文件传输工具
+ * 版本 v1.3.0
+ * 包含：XSS 防护、断点安全的暂停/继续、分块回执与流控、OPFS 大文件流式接收、
+ *       错误处理、重连机制、浏览器通知
  */
 
 // ==========================================
@@ -12,9 +13,42 @@ const Utils = {
    * HTML 转义，防止 XSS
    */
   escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    const map = {
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    };
+    return String(text ?? '').replace(/[&<>"']/g, ch => map[ch]);
+  },
+
+  /**
+   * 校验来自网络的 fileId：只允许安全字符，避免注入 DOM / 存储路径
+   */
+  isValidFileId(id) {
+    return typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id);
+  },
+
+  /**
+   * 校验设备 ID，并排除会污染普通对象原型的特殊键
+   */
+  isValidDeviceId(id) {
+    return typeof id === 'string' &&
+      /^[A-Za-z0-9_-]{1,128}$/.test(id) &&
+      id !== '__proto__' && id !== 'prototype' && id !== 'constructor';
+  },
+
+  /**
+   * 清洗来自对端的文件名（去掉路径分隔符和控制字符）
+   */
+  sanitizeFileName(name) {
+    if (typeof name !== 'string') return '未命名文件';
+    const cleaned = name
+      .replace(/[\\/]/g, '_')
+      .replace(/[\u0000-\u001f\u007f]/g, '')
+      .trim();
+    return cleaned ? cleaned.slice(0, 255) : '未命名文件';
   },
 
   /**
@@ -93,10 +127,7 @@ class NotificationManager {
     if (document.visibilityState === 'visible') {
       return; // 页面可见时不显示通知
     }
-    new Notification(title, {
-      icon: '📦',
-      ...options
-    });
+    new Notification(title, options);
   }
 }
 
@@ -108,8 +139,71 @@ class FileTransferManager {
     this.app = app;
     this.transfers = new Map(); // 活跃的传输任务
     this.CHUNK_SIZE = 64 * 1024; // 64KB
-    this.MAX_MEMORY_SIZE = 1024 * 1024 * 1024; // 1GB 接收上限（Blob 缓冲可落盘，峰值内存远低于文件体积）
+    // 无 OPFS 时走内存 Blob 回退，保留 1GB 上限；支持 OPFS 时按磁盘流式接收
+    this.MAX_MEMORY_SIZE = 1024 * 1024 * 1024;
+    this.MAX_STREAM_FILE_SIZE = 32 * 1024 * 1024 * 1024;
+    this.WINDOW_CHUNKS = 32; // 每个接收方最多 32 块（2MB）未确认，避免灌爆 DataChannel
+    this.ACK_INTERVAL = 8; // 接收方每写入 8 块回执一次
+    this.MAX_QUEUED_MESSAGES = 64; // PeerJS 内部发送队列保护
+    this.READY_TIMEOUT = 15000;
+    this.ACK_TIMEOUT = 60000;
+    this.DONE_TIMEOUT = 120000;
+    this.CLEANUP_DELAY = 2000;
+    this.OPFS_DIR = 'fileshare-receive';
+    this.opfsDirPromise = null;
+    this.reservedFileIds = new Set();
   }
+
+  // ---------- 基础工具 ----------
+
+  getConnection(peerId) {
+    return this.app.connectionManager.connections.find(c => c.peer === peerId && c.open) || null;
+  }
+
+  sendToPeer(peerId, data) {
+    const conn = this.getConnection(peerId);
+    return this.sendOnConnection(conn, data);
+  }
+
+  sendOnConnection(conn, data) {
+    if (!conn || conn.open === false) return false;
+    try {
+      conn.send(data);
+      return true;
+    } catch (error) {
+      console.warn('Failed to send message:', error);
+      return false;
+    }
+  }
+
+  reasonText(reason) {
+    const messages = {
+      'too-large': '文件超过接收上限',
+      'no-space': '对方存储空间不足',
+      'invalid': '文件信息无效',
+      'duplicate': '重复的文件传输请求',
+      'write-failed': '写入磁盘失败',
+      'incomplete': '文件传输不完整',
+      'save-failed': '保存文件失败',
+      'disconnected': '对方已断开连接',
+      'cancelled': '对方取消了接收',
+      'timeout': '等待对方响应超时'
+    };
+    return messages[reason] || reason || '传输失败';
+  }
+
+  clearSendTimers(task) {
+    if (task.readyTimer) {
+      clearTimeout(task.readyTimer);
+      task.readyTimer = null;
+    }
+    if (task.doneTimer) {
+      clearTimeout(task.doneTimer);
+      task.doneTimer = null;
+    }
+  }
+
+  // ---------- 任务创建 ----------
 
   /**
    * 创建发送任务
@@ -117,20 +211,29 @@ class FileTransferManager {
   createSendTask(file, targets) {
     const fileId = Utils.generateId();
     const totalChunks = Math.ceil(file.size / this.CHUNK_SIZE);
-    
+
     const task = {
+      direction: 'send',
       fileId,
       file,
       fileName: file.name,
       fileSize: file.size,
       totalChunks,
       currentChunk: 0,
-      targets,
-      status: 'pending', // pending, sending, paused, completed, cancelled, error
+      // 拷贝一份目标集合：外部清空/切换目标不能影响已经开始的传输
+      targets: targets ? new Set(targets) : null,
+      status: 'pending', // pending, waiting, sending, paused, finalizing, completed, cancelled, error
       progress: 0,
       sentBytes: 0,
       startTime: Date.now(),
-      lastProgressTime: Date.now()
+      lastProgressTime: Date.now(),
+      lastTransferAt: Date.now(),
+      generation: 0,
+      runningGeneration: -1,
+      recipients: new Map(), // peerId -> { state, acked, reason }
+      readyTimer: null,
+      doneTimer: null,
+      lastUiAt: 0
     };
 
     this.transfers.set(fileId, task);
@@ -142,120 +245,375 @@ class FileTransferManager {
    */
   createReceiveTask(fileId, fileName, fileSize, totalChunks, senderName) {
     const task = {
+      direction: 'receive',
       fileId,
       fileName,
       fileSize,
       totalChunks,
       currentChunk: 0,
-      chunks: [],
+      chunks: null,
       status: 'receiving',
       progress: 0,
       receivedBytes: 0,
       senderName,
-      startTime: Date.now()
+      startTime: Date.now(),
+      conn: null,
+      sink: null,
+      writeChain: Promise.resolve(),
+      writeError: null,
+      writtenChunks: 0,
+      lastAckSent: 0,
+      lastUiAt: 0
     };
 
     this.transfers.set(fileId, task);
     return task;
   }
 
-  /**
-   * 开始发送文件
-   */
-  async startSend(fileId) {
-    const task = this.transfers.get(fileId);
-    if (!task || (task.status !== 'pending' && task.status !== 'paused')) return;
+  // ---------- 发送端 ----------
 
-    task.status = 'sending';
-    
-    // 如果是暂停后恢复，不需要重新发送元数据和添加进度项
-    const isResuming = task.currentChunk > 0;
-    
-    if (!isResuming) {
-      // 发送文件元数据
-      const sendMethod = task.targets 
-        ? (data) => this.app.sendToTargets(task.targets, data)
-        : (data) => this.app.broadcast(data);
-
-      sendMethod({
-        type: 'file-meta',
-        fileId: task.fileId,
-        fileName: task.fileName,
-        fileSize: task.fileSize,
-        totalChunks: task.totalChunks,
-        senderName: this.app.nickname || '匿名'
-      });
-
-      this.app.addProgressItem(task);
+  resolveRecipients(task) {
+    let ids;
+    if (task.targets) {
+      ids = Array.from(task.targets);
+    } else {
+      ids = Object.keys(this.app.devices).filter(id => id !== this.app.peerId);
     }
-
-    // 立即更新状态为发送中
-    this.app.updateProgress(fileId, task.progress, task.sentBytes, '发送中...');
-    
-    // 开始发送数据块
-    await this.sendChunks(fileId);
+    return ids.filter(id => !!this.getConnection(id));
   }
 
   /**
-   * 发送文件块
+   * 开始/继续发送。先等待接收方 file-ready，收到确认后再发送分块。
+   */
+  async startSend(fileId) {
+    const task = this.transfers.get(fileId);
+    if (!task || task.direction !== 'send') return;
+
+    if (task.status === 'paused') {
+      task.status = 'sending';
+      task.generation++;
+      task.lastTransferAt = Date.now();
+      this.app.updateProgress(fileId, task.progress, task.sentBytes, '发送中...');
+      this.sendChunks(fileId);
+      return;
+    }
+    if (task.status !== 'pending') return;
+
+    const recipientIds = this.resolveRecipients(task);
+    if (recipientIds.length === 0) {
+      this.failSend(task, '没有可用的接收设备');
+      return;
+    }
+
+    task.status = 'waiting';
+    for (const peerId of recipientIds) {
+      task.recipients.set(peerId, { state: 'waiting', acked: 0, reason: null });
+    }
+    task.lastTransferAt = Date.now();
+
+    this.app.addProgressItem(task);
+    this.app.updateProgress(fileId, 0, 0, '等待接收方确认...');
+
+    const meta = {
+      type: 'file-meta',
+      fileId: task.fileId,
+      fileName: task.fileName,
+      fileSize: task.fileSize,
+      totalChunks: task.totalChunks,
+      senderName: this.app.nickname || '匿名'
+    };
+
+    for (const peerId of recipientIds) {
+      if (!this.sendToPeer(peerId, meta)) {
+        this.markRecipientFailed(task, peerId, 'disconnected');
+      }
+    }
+
+    task.readyTimer = setTimeout(() => this.handleReadyTimeout(fileId), this.READY_TIMEOUT);
+    this.settleSend(task);
+  }
+
+  markRecipientFailed(task, peerId, reason) {
+    const recipient = task.recipients.get(peerId);
+    if (!recipient || recipient.state === 'done' || recipient.state === 'failed') return;
+    recipient.state = 'failed';
+    recipient.reason = reason;
+    task.lastError = reason;
+  }
+
+  getActiveRecipientIds(task) {
+    const ids = [];
+    for (const [peerId, recipient] of task.recipients) {
+      if (recipient.state === 'active') ids.push(peerId);
+    }
+    return ids;
+  }
+
+  /**
+   * 根据各接收方状态推进发送握手/收尾。
+   */
+  settleSend(task) {
+    if (!task || task.direction !== 'send') return;
+    if (['completed', 'error', 'cancelled'].includes(task.status)) return;
+
+    let waiting = 0;
+    let active = 0;
+    let done = 0;
+    for (const recipient of task.recipients.values()) {
+      if (recipient.state === 'waiting') waiting++;
+      else if (recipient.state === 'active') active++;
+      else if (recipient.state === 'done') done++;
+    }
+
+    if (waiting > 0) return;
+
+    if (active === 0) {
+      if (done > 0) this.completeSend(task);
+      else this.failSend(task, task.lastError || '接收方未接受传输');
+      return;
+    }
+
+    if (task.status === 'waiting') {
+      clearTimeout(task.readyTimer);
+      task.readyTimer = null;
+      task.status = 'sending';
+      task.generation++;
+      task.lastTransferAt = Date.now();
+      this.app.updateProgress(task.fileId, task.progress, task.sentBytes, '发送中...');
+      this.sendChunks(task.fileId);
+    }
+  }
+
+  handleReady(fileId, peerId) {
+    const task = this.transfers.get(fileId);
+    if (!task || task.direction !== 'send') return;
+    const recipient = task.recipients.get(peerId);
+    if (!recipient || recipient.state !== 'waiting') return;
+
+    recipient.state = 'active';
+    recipient.acked = 0;
+    task.lastTransferAt = Date.now();
+    this.settleSend(task);
+  }
+
+  handleReadyTimeout(fileId) {
+    const task = this.transfers.get(fileId);
+    if (!task || task.status !== 'waiting') return;
+    for (const [peerId, recipient] of task.recipients) {
+      if (recipient.state === 'waiting') this.markRecipientFailed(task, peerId, 'timeout');
+    }
+    this.settleSend(task);
+  }
+
+  handleAck(fileId, peerId, receivedChunks) {
+    const task = this.transfers.get(fileId);
+    if (!task || task.direction !== 'send') return;
+    const recipient = task.recipients.get(peerId);
+    if (!recipient) return;
+    if (!Number.isSafeInteger(receivedChunks) || receivedChunks < 0 || receivedChunks > task.totalChunks) return;
+
+    if (receivedChunks > recipient.acked) {
+      recipient.acked = receivedChunks;
+      task.lastTransferAt = Date.now();
+    }
+  }
+
+  handleRejected(fileId, peerId, data) {
+    const task = this.transfers.get(fileId);
+    if (!task || task.direction !== 'send') return;
+    const recipient = task.recipients.get(peerId);
+    if (!recipient || recipient.state === 'failed' || recipient.state === 'done') return;
+
+    const reason = typeof data.reason === 'string' ? data.reason : 'unknown';
+    this.markRecipientFailed(task, peerId, reason);
+
+    const limitText = Number.isSafeInteger(data.limit)
+      ? `（上限 ${Utils.formatFileSize(data.limit)}）`
+      : '';
+    this.app.showToast(
+      `对方拒绝接收 ${task.fileName}：${this.reasonText(reason)}${limitText}`,
+      'error'
+    );
+    this.settleSend(task);
+  }
+
+  handleDelivered(fileId, peerId) {
+    const task = this.transfers.get(fileId);
+    if (!task || task.direction !== 'send') return;
+    const recipient = task.recipients.get(peerId);
+    if (!recipient || recipient.state === 'done' || recipient.state === 'failed') return;
+
+    recipient.state = 'done';
+    task.lastTransferAt = Date.now();
+    this.settleSend(task);
+  }
+
+  handleFailed(fileId, peerId, reason) {
+    const task = this.transfers.get(fileId);
+    if (!task || task.direction !== 'send') return;
+    if (!task.recipients.has(peerId)) return;
+
+    this.markRecipientFailed(task, peerId, reason || 'save-failed');
+    this.app.showToast(`接收方保存失败：${this.reasonText(reason || 'save-failed')}`, 'error');
+    this.settleSend(task);
+  }
+
+  handleDoneTimeout(fileId) {
+    const task = this.transfers.get(fileId);
+    if (!task || task.status !== 'finalizing') return;
+    for (const [peerId, recipient] of task.recipients) {
+      if (recipient.state === 'active') this.markRecipientFailed(task, peerId, 'timeout');
+    }
+    this.settleSend(task);
+  }
+
+  /**
+   * 接收方主动取消：只移除这个接收方，广播场景下其他接收方继续。
+   */
+  handleCancelled(fileId, peerId) {
+    const task = this.transfers.get(fileId);
+    if (!task) return;
+
+    if (task.direction === 'receive') {
+      if (task.conn && task.conn.peer !== peerId) return;
+      this.cancelReceive(fileId);
+      this.app.showToast(`发送方取消了: ${task.fileName}`, 'error');
+      return;
+    }
+
+    const recipient = task.recipients.get(peerId);
+    if (!recipient || recipient.state === 'done' || recipient.state === 'failed') return;
+    this.markRecipientFailed(task, peerId, 'cancelled');
+    this.app.showToast(`对方取消了接收: ${task.fileName}`, 'error');
+    this.settleSend(task);
+  }
+
+  updateSendProgress(task) {
+    const now = Date.now();
+    if (task.currentChunk !== task.totalChunks && now - task.lastUiAt < 80) return;
+    task.lastUiAt = now;
+    this.app.updateProgress(task.fileId, task.progress, task.sentBytes);
+  }
+
+  /**
+   * 等待发送窗口：窗口按“接收方已回执的分块数”计算，同时在 peer 内部队列过长时等待。
+   */
+  async waitForSendWindow(task, generation) {
+    while (task.status === 'sending' && task.generation === generation) {
+      let activeIds = this.getActiveRecipientIds(task);
+      if (activeIds.length === 0) {
+        this.settleSend(task);
+        return false;
+      }
+
+      let blocked = false;
+      for (const peerId of activeIds) {
+        const conn = this.getConnection(peerId);
+        if (!conn) {
+          this.markRecipientFailed(task, peerId, 'disconnected');
+          blocked = true;
+          continue;
+        }
+        const recipient = task.recipients.get(peerId);
+        if (task.currentChunk >= recipient.acked + this.WINDOW_CHUNKS) blocked = true;
+        if (typeof conn.bufferSize === 'number' && conn.bufferSize > this.MAX_QUEUED_MESSAGES) blocked = true;
+      }
+
+      if (this.getActiveRecipientIds(task).length === 0) {
+        this.settleSend(task);
+        return false;
+      }
+      if (!blocked) return true;
+
+      if (Date.now() - task.lastTransferAt > this.ACK_TIMEOUT) {
+        for (const peerId of this.getActiveRecipientIds(task)) {
+          this.markRecipientFailed(task, peerId, 'timeout');
+        }
+        this.settleSend(task);
+        return false;
+      }
+      await Utils.delay(10);
+    }
+    return false;
+  }
+
+  /**
+   * 发送文件块。generation 用来让“暂停前”的旧循环在恢复后立即失效，避免重复发送。
    */
   async sendChunks(fileId) {
     const task = this.transfers.get(fileId);
-    if (!task || task.status !== 'sending') return;
+    if (!task || task.direction !== 'send' || task.status !== 'sending') return;
+    if (task.runningGeneration === task.generation) return;
+    task.runningGeneration = task.generation;
+    const generation = task.generation;
 
-    const sendMethod = task.targets 
-      ? (data) => this.app.sendToTargets(task.targets, data)
-      : (data) => this.app.broadcast(data);
+    try {
+      while (task.currentChunk < task.totalChunks) {
+        if (task.status !== 'sending' || task.generation !== generation) return;
 
-    while (task.currentChunk < task.totalChunks && task.status === 'sending') {
-      const chunk = task.file.slice(
-        task.currentChunk * this.CHUNK_SIZE,
-        Math.min((task.currentChunk + 1) * this.CHUNK_SIZE, task.fileSize)
-      );
+        const canSend = await this.waitForSendWindow(task, generation);
+        if (!canSend) return;
 
-      const arrayBuffer = await chunk.arrayBuffer();
-      
-      sendMethod({
-        type: 'file-chunk',
-        fileId: task.fileId,
-        chunk: arrayBuffer,
-        chunkIndex: task.currentChunk,
-        totalChunks: task.totalChunks
-      });
+        const chunkIndex = task.currentChunk;
+        const blob = task.file.slice(
+          chunkIndex * this.CHUNK_SIZE,
+          Math.min((chunkIndex + 1) * this.CHUNK_SIZE, task.fileSize)
+        );
+        const arrayBuffer = await blob.arrayBuffer();
 
-      task.currentChunk++;
-      task.sentBytes = Math.min(task.currentChunk * this.CHUNK_SIZE, task.fileSize);
-      task.progress = Math.round((task.currentChunk / task.totalChunks) * 100);
+        if (task.status !== 'sending' || task.generation !== generation) return;
 
-      // 每次都更新进度，让用户看到更流畅的进度
-      this.app.updateProgress(task.fileId, task.progress, task.sentBytes);
-      task.lastProgressTime = Date.now();
+        const activeIds = this.getActiveRecipientIds(task);
+        if (activeIds.length === 0) {
+          this.settleSend(task);
+          return;
+        }
 
-      // 给浏览器一些喘息时间，防止 UI 卡顿
-      await Utils.delay(5);
-    }
+        const message = {
+          type: 'file-chunk',
+          fileId: task.fileId,
+          chunk: arrayBuffer,
+          chunkIndex,
+          totalChunks: task.totalChunks
+        };
 
-    if (task.status === 'sending') {
-      // 传输完成
-      task.status = 'completed';
-      task.progress = 100;
-      
-      sendMethod({
-        type: 'file-complete',
-        fileId: task.fileId,
-        fileSize: task.fileSize
-      });
+        let delivered = 0;
+        for (const peerId of activeIds) {
+          if (this.sendToPeer(peerId, message)) delivered++;
+          else this.markRecipientFailed(task, peerId, 'disconnected');
+        }
+        if (delivered === 0) {
+          this.settleSend(task);
+          return;
+        }
 
-      this.app.updateProgress(task.fileId, 100, task.fileSize, '已完成');
-      this.app.addToHistory('sent', task.fileName, task.fileSize);
-      this.app.showToast(`已发送: ${task.fileName}`, 'success');
-      
-      this.app.notificationManager.show('文件发送成功', {
-        body: `${task.fileName} (${Utils.formatFileSize(task.fileSize)})`
-      });
+        task.currentChunk++;
+        task.sentBytes = Math.min(task.currentChunk * this.CHUNK_SIZE, task.fileSize);
+        task.progress = Math.round((task.currentChunk / task.totalChunks) * 100);
+        task.lastTransferAt = Date.now();
+        this.updateSendProgress(task);
 
-      // 清理任务
-      setTimeout(() => this.cleanupTask(fileId), 2000);
+        // 给浏览器 UI 和执行接收端消息的机会
+        await Utils.delay(0);
+      }
+
+      if (task.status !== 'sending' || task.generation !== generation) return;
+
+      task.status = 'finalizing';
+      task.lastTransferAt = Date.now();
+      this.app.updateProgress(task.fileId, task.progress, task.sentBytes, '等待对方保存...');
+
+      for (const peerId of this.getActiveRecipientIds(task)) {
+        if (!this.sendToPeer(peerId, { type: 'file-complete', fileId: task.fileId, fileSize: task.fileSize })) {
+          this.markRecipientFailed(task, peerId, 'disconnected');
+        }
+      }
+
+      task.doneTimer = setTimeout(() => this.handleDoneTimeout(fileId), this.DONE_TIMEOUT);
+      this.settleSend(task);
+    } catch (error) {
+      console.error('Send file failed:', error);
+      this.failSend(task, '发送过程出错');
     }
   }
 
@@ -264,9 +622,10 @@ class FileTransferManager {
    */
   pauseTransfer(fileId) {
     const task = this.transfers.get(fileId);
-    if (!task || task.status !== 'sending') return;
+    if (!task || task.direction !== 'send' || task.status !== 'sending') return;
 
     task.status = 'paused';
+    task.generation++; // 使正在 await 的旧循环失效
     this.app.updateProgress(fileId, task.progress, task.sentBytes, '已暂停');
     this.app.showToast('传输已暂停', 'success');
   }
@@ -276,122 +635,430 @@ class FileTransferManager {
    */
   resumeTransfer(fileId) {
     const task = this.transfers.get(fileId);
-    if (!task || task.status !== 'paused') return;
+    if (!task || task.direction !== 'send' || task.status !== 'paused') return;
 
-    this.startSend(fileId);
+    task.status = 'sending';
+    task.generation++;
+    task.lastTransferAt = Date.now();
+    this.app.updateProgress(fileId, task.progress, task.sentBytes, '发送中...');
+    this.sendChunks(fileId);
     this.app.showToast('传输已继续', 'success');
   }
 
+  completeSend(task) {
+    if (task.status === 'completed') return;
+    this.clearSendTimers(task);
+    task.status = 'completed';
+    task.progress = 100;
+    task.sentBytes = task.fileSize;
+
+    let failedCount = 0;
+    for (const recipient of task.recipients.values()) {
+      if (recipient.state === 'failed') failedCount++;
+    }
+
+    const statusText = failedCount > 0 ? '已完成（部分设备未接收）' : '已完成';
+    this.app.updateProgress(task.fileId, 100, task.fileSize, statusText);
+    this.app.addToHistory('sent', task.fileName, task.fileSize);
+    this.app.showToast(
+      failedCount > 0
+        ? `已发送: ${task.fileName}（${failedCount} 个设备未接收）`
+        : `已发送: ${task.fileName}`,
+      'success'
+    );
+    this.app.notificationManager.show('文件发送成功', {
+      body: `${task.fileName} (${Utils.formatFileSize(task.fileSize)})`
+    });
+    setTimeout(() => this.cleanupTask(task.fileId), this.CLEANUP_DELAY);
+  }
+
+  failSend(task, reason) {
+    if (['completed', 'error', 'cancelled'].includes(task.status)) return;
+    this.clearSendTimers(task);
+    task.status = 'error';
+    task.generation++;
+    const message = this.reasonText(reason);
+
+    for (const [peerId, recipient] of task.recipients) {
+      if (recipient.state === 'waiting' || recipient.state === 'active') {
+        this.sendToPeer(peerId, {
+          type: 'file-cancelled',
+          fileId: task.fileId,
+          fileName: task.fileName
+        });
+      }
+    }
+
+    this.app.updateProgress(task.fileId, task.progress, task.sentBytes, `发送失败：${message}`);
+    this.app.showToast(`发送失败: ${task.fileName}（${message}）`, 'error');
+    setTimeout(() => this.cleanupTask(task.fileId), this.CLEANUP_DELAY);
+  }
+
+  // ---------- 接收端 ----------
+
+  async getOpfsDir() {
+    if (typeof navigator === 'undefined' || !navigator.storage ||
+        typeof navigator.storage.getDirectory !== 'function') {
+      return null;
+    }
+    if (!this.opfsDirPromise) {
+      this.opfsDirPromise = navigator.storage.getDirectory()
+        .then(root => root.getDirectoryHandle(this.OPFS_DIR, { create: true }))
+        .catch(error => {
+          console.warn('OPFS unavailable, fall back to memory:', error);
+          this.opfsDirPromise = null;
+          return null;
+        });
+    }
+    return this.opfsDirPromise;
+  }
+
+  rejectMeta(conn, fileId, fileName, reason, extra = {}) {
+    const safeName = Utils.sanitizeFileName(fileName);
+    this.sendOnConnection(conn, {
+      type: 'file-rejected',
+      fileId,
+      fileName: safeName,
+      reason,
+      ...extra
+    });
+    this.app.showToast(`拒绝接收 ${safeName}：${this.reasonText(reason)}`, 'error');
+  }
+
+  async attachOpfsSink(task, dir) {
+    const name = 'recv-' + task.fileId + '.part';
+    let handle = null;
+    try {
+      handle = await dir.getFileHandle(name, { create: true });
+      const writable = await handle.createWritable({ keepExistingData: false });
+      task.sink = { type: 'opfs', dir, handle, writable, fileName: name };
+      return true;
+    } catch (error) {
+      console.warn('OPFS sink setup failed:', error);
+      if (handle) {
+        try { await dir.removeEntry(name); } catch (e) { /* 忽略清理失败 */ }
+      }
+      task.sink = null;
+      return false;
+    }
+  }
+
   /**
-   * 取消传输
+   * 收到 file-meta：校验、准备落盘、回 file-ready 后才允许发送方发块。
+   * 支持 OPFS 时大文件直接流式写磁盘，不再累积在内存 Blob 数组里。
+   */
+  async handleFileMeta(data, conn) {
+    const fileId = data.fileId;
+    if (!Utils.isValidFileId(fileId)) return;
+
+    if (this.transfers.has(fileId) || this.reservedFileIds.has(fileId)) {
+      this.rejectMeta(conn, fileId, data.fileName, 'duplicate');
+      return;
+    }
+    this.reservedFileIds.add(fileId);
+
+    try {
+      const invalid = !Number.isSafeInteger(data.fileSize) || data.fileSize < 0 ||
+        !Number.isSafeInteger(data.totalChunks) ||
+        data.totalChunks !== Math.ceil(data.fileSize / this.CHUNK_SIZE);
+      if (invalid) {
+        this.rejectMeta(conn, fileId, data.fileName, 'invalid');
+        return;
+      }
+
+      const dir = await this.getOpfsDir();
+      const useOpfs = !!dir;
+      const maxSize = useOpfs ? this.MAX_STREAM_FILE_SIZE : this.MAX_MEMORY_SIZE;
+      if (data.fileSize > maxSize) {
+        this.rejectMeta(conn, fileId, data.fileName, 'too-large', { limit: maxSize });
+        return;
+      }
+
+      if (useOpfs && typeof navigator.storage.estimate === 'function') {
+        try {
+          const estimate = await navigator.storage.estimate();
+          if (typeof estimate.quota === 'number' && typeof estimate.usage === 'number') {
+            const remaining = Math.max(0, estimate.quota - estimate.usage);
+            if (data.fileSize > remaining * 0.9) {
+              this.rejectMeta(conn, fileId, data.fileName, 'no-space', { limit: remaining });
+              return;
+            }
+          }
+        } catch (error) {
+          console.warn('storage.estimate failed:', error);
+        }
+      }
+
+      if (this.transfers.has(fileId)) {
+        this.rejectMeta(conn, fileId, data.fileName, 'duplicate');
+        return;
+      }
+
+      const fileName = Utils.sanitizeFileName(data.fileName);
+      const senderName = typeof data.senderName === 'string' ? data.senderName.slice(0, 40) : '匿名';
+      const task = this.createReceiveTask(
+        fileId, fileName, data.fileSize, data.totalChunks, senderName
+      );
+      task.conn = conn;
+
+      let attached = false;
+      if (useOpfs) attached = await this.attachOpfsSink(task, dir);
+      if (!attached) {
+        if (data.fileSize > this.MAX_MEMORY_SIZE) {
+          this.cleanupTask(fileId);
+          this.rejectMeta(conn, fileId, fileName, 'no-space');
+          return;
+        }
+        task.sink = { type: 'memory' };
+        task.chunks = [];
+      }
+
+      this.app.ui.addProgressItem(task);
+      this.app.updateProgress(fileId, 0, 0, '接收中...');
+      this.sendOnConnection(conn, { type: 'file-ready', fileId });
+    } finally {
+      this.reservedFileIds.delete(fileId);
+    }
+  }
+
+  maybeSendReceiveAck(task) {
+    if (task.status !== 'receiving') return;
+    if (task.writtenChunks - task.lastAckSent < this.ACK_INTERVAL) return;
+    task.lastAckSent = task.writtenChunks;
+    this.sendOnConnection(task.conn, {
+      type: 'file-ack',
+      fileId: task.fileId,
+      receivedChunks: task.writtenChunks
+    });
+  }
+
+  updateReceiveProgress(task) {
+    const now = Date.now();
+    if (task.currentChunk !== task.totalChunks && now - task.lastUiAt < 80) return;
+    task.lastUiAt = now;
+    this.app.updateProgress(task.fileId, task.progress, task.receivedBytes);
+  }
+
+  /**
+   * 处理接收到的文件块：顺序、大小校验后写入 OPFS 或内存 Blob。
+   */
+  handleChunk(fileId, chunk, chunkIndex, totalChunks, peerId = null) {
+    const task = this.transfers.get(fileId);
+    if (!task || task.direction !== 'receive' || task.status !== 'receiving') return;
+    if (peerId && task.conn && task.conn.peer !== peerId) return; // 分块必须来自建立传输的那个对端
+
+    if (!Number.isSafeInteger(chunkIndex) || chunkIndex < 0 ||
+        !Number.isSafeInteger(totalChunks) || totalChunks !== task.totalChunks) {
+      this.failReceive(task, 'invalid');
+      return;
+    }
+    if (chunkIndex < task.currentChunk) return; // 重复块，直接忽略
+    if (chunkIndex !== task.currentChunk) {
+      this.failReceive(task, 'incomplete');
+      return;
+    }
+
+    let blob;
+    if (typeof Blob !== 'undefined' && chunk instanceof Blob) {
+      blob = chunk;
+    } else if (chunk instanceof ArrayBuffer || ArrayBuffer.isView(chunk)) {
+      blob = new Blob([chunk]);
+    } else {
+      this.failReceive(task, 'invalid');
+      return;
+    }
+
+    const expectedSize = chunkIndex === task.totalChunks - 1
+      ? task.fileSize - chunkIndex * this.CHUNK_SIZE
+      : this.CHUNK_SIZE;
+    if (blob.size !== expectedSize) {
+      this.failReceive(task, 'invalid');
+      return;
+    }
+
+    const index = chunkIndex;
+    task.currentChunk = index + 1;
+    task.receivedBytes += blob.size;
+    task.progress = Math.round((task.currentChunk / task.totalChunks) * 100);
+    this.updateReceiveProgress(task);
+
+    if (task.sink && task.sink.type === 'opfs') {
+      const writable = task.sink.writable;
+      task.writeChain = task.writeChain
+        .then(async () => {
+          if (task.writeError) return;
+          try {
+            await writable.write(blob);
+          } catch (error) {
+            task.writeError = error;
+            this.failReceive(task, 'write-failed');
+            return;
+          }
+          task.writtenChunks++;
+          this.maybeSendReceiveAck(task);
+        })
+        .catch(error => {
+          task.writeError = task.writeError || error;
+          this.failReceive(task, 'write-failed');
+        });
+    } else {
+      if (!task.chunks) task.chunks = [];
+      task.chunks[index] = blob;
+      task.writtenChunks++;
+      this.maybeSendReceiveAck(task);
+    }
+  }
+
+  /**
+   * 完成文件接收：等待写入链、关闭 writer、校验大小、通知发送方。
+   */
+  async completeReceive(fileId, peerId = null) {
+    const task = this.transfers.get(fileId);
+    if (!task || task.direction !== 'receive' || task.status !== 'receiving') return;
+    if (peerId && task.conn && task.conn.peer !== peerId) return;
+
+    try {
+      await task.writeChain;
+      if (task.writeError) throw task.writeError;
+      if (task.currentChunk !== task.totalChunks) {
+        await this.failReceive(task, 'incomplete');
+        return;
+      }
+
+      let receivedBlob;
+      if (task.sink && task.sink.type === 'opfs') {
+        await task.sink.writable.close();
+        receivedBlob = await task.sink.handle.getFile();
+        if (receivedBlob.size !== task.fileSize) throw new Error('接收文件大小不一致');
+        task.sink = null; // 已完成的文件保留在 OPFS，直到页面关闭（File 快照可正常下载）
+      } else {
+        receivedBlob = new Blob(task.chunks);
+        if (receivedBlob.size !== task.fileSize) throw new Error('接收文件大小不一致');
+        task.chunks = [];
+      }
+
+      task.status = 'completed';
+      task.progress = 100;
+      task.receivedBytes = task.fileSize;
+
+      this.sendOnConnection(task.conn, { type: 'file-received', fileId });
+      this.app.addReceivedFile(task.fileName, task.fileSize, receivedBlob);
+      this.app.addToHistory('received', task.fileName, task.fileSize);
+      this.app.updateProgress(fileId, 100, task.fileSize, '已完成');
+      this.app.showToast(`已接收: ${task.fileName}`, 'success');
+      this.app.notificationManager.show('收到新文件', {
+        body: `${task.senderName} 发送了 ${task.fileName}`
+      });
+
+      setTimeout(() => this.cleanupTask(fileId), this.CLEANUP_DELAY);
+    } catch (error) {
+      console.error('Complete receive failed:', error);
+      const reason = error && error.name === 'QuotaExceededError' ? 'no-space' : 'save-failed';
+      await this.failReceive(task, reason);
+    }
+  }
+
+  async cleanupSink(task) {
+    const sink = task.sink;
+    if (!sink) return;
+    task.sink = null;
+
+    if (sink.type === 'opfs') {
+      try { await sink.writable.abort(); } catch (error) { /* 已关闭或已失效 */ }
+      try { await sink.dir.removeEntry(sink.fileName); } catch (error) { /* 可能不存在 */ }
+    }
+  }
+
+  async failReceive(task, reason) {
+    if (!task || task.direction !== 'receive' || task.status !== 'receiving') return;
+    task.status = 'error';
+    task.generation = (task.generation || 0) + 1;
+    this.sendOnConnection(task.conn, {
+      type: 'file-failed',
+      fileId: task.fileId,
+      reason
+    });
+    this.app.updateProgress(task.fileId, task.progress, task.receivedBytes, `接收失败：${this.reasonText(reason)}`);
+    this.app.showToast(`接收失败: ${task.fileName}（${this.reasonText(reason)}）`, 'error');
+    await this.cleanupSink(task);
+    task.chunks = [];
+    setTimeout(() => this.cleanupTask(task.fileId), this.CLEANUP_DELAY);
+  }
+
+  /**
+   * 发送端或接收端连接断开时的清理
+   */
+  handlePeerDisconnected(peerId) {
+    for (const task of Array.from(this.transfers.values())) {
+      if (task.direction === 'send') {
+        const recipient = task.recipients.get(peerId);
+        if (recipient && (recipient.state === 'waiting' || recipient.state === 'active')) {
+          this.markRecipientFailed(task, peerId, 'disconnected');
+          this.settleSend(task);
+        }
+      } else if (task.direction === 'receive' && task.conn &&
+                 task.conn.peer === peerId && task.status === 'receiving') {
+        this.failReceive(task, 'disconnected');
+      }
+    }
+  }
+
+  /**
+   * 发送端取消传输（也用于接收端点击取消）
    */
   cancelTransfer(fileId) {
     const task = this.transfers.get(fileId);
     if (!task) return;
 
+    const isReceive = task.direction === 'receive';
     task.status = 'cancelled';
-    
-    const sendMethod = task.targets 
-      ? (data) => this.app.sendToTargets(task.targets, data)
-      : (data) => this.app.broadcast(data);
+    task.generation = (task.generation || 0) + 1;
+    this.clearSendTimers(task);
 
-    sendMethod({
-      type: 'file-cancelled',
-      fileId: fileId,
-      fileName: task.fileName
-    });
-
-    const progressItem = document.getElementById('progress-item-' + fileId);
-    if (progressItem) {
-      progressItem.remove();
-    }
-
-    this.cleanupTask(fileId);
-    this.app.showToast('已取消发送', 'error');
-  }
-
-  /**
-   * 处理接收到的文件块
-   */
-  handleChunk(fileId, chunk, chunkIndex, totalChunks) {
-    let task = this.transfers.get(fileId);
-    
-    if (!task) {
-      console.warn('Unknown file transfer:', fileId);
-      return;
-    }
-
-    if (task.status !== 'receiving') return;
-
-    // 攒 Blob 而不是 ArrayBuffer：浏览器 Blob 存储可落盘，大幅降低峰值内存
-    const blob = chunk instanceof Blob ? chunk : new Blob([chunk]);
-    task.chunks[chunkIndex] = blob;
-    task.receivedBytes += blob.size;
-    task.currentChunk = Math.max(task.currentChunk, chunkIndex + 1);
-    task.progress = Math.round((task.currentChunk / totalChunks) * 100);
-
-    this.app.updateProgress(fileId, task.progress, task.receivedBytes);
-
-    // 内存检查
-    if (task.receivedBytes > this.MAX_MEMORY_SIZE) {
-      this.app.showToast('文件过大，内存不足', 'error');
-      task.status = 'error';
-      this.cleanupTask(fileId);
-      return;
-    }
-  }
-
-  /**
-   * 完成文件接收
-   */
-  completeReceive(fileId) {
-    const task = this.transfers.get(fileId);
-    if (!task || task.status !== 'receiving') return;
-
-    task.status = 'completed';
-
-    // 检查是否所有块都收到
-    const missingChunks = [];
-    for (let i = 0; i < task.totalChunks; i++) {
-      if (!task.chunks[i]) {
-        missingChunks.push(i);
+    if (isReceive) {
+      this.sendOnConnection(task.conn, {
+        type: 'file-cancelled',
+        fileId,
+        fileName: task.fileName
+      });
+    } else {
+      for (const [peerId, recipient] of task.recipients) {
+        if (recipient.state === 'waiting' || recipient.state === 'active') {
+          this.sendToPeer(peerId, {
+            type: 'file-cancelled',
+            fileId,
+            fileName: task.fileName
+          });
+        }
       }
     }
 
-    if (missingChunks.length > 0) {
-      this.app.showToast('文件传输不完整，缺少数据块', 'error');
-      this.cleanupTask(fileId);
-      return;
-    }
+    if (task.sink) this.cleanupSink(task);
+    task.chunks = [];
+    task.file = null;
 
-    // 组装文件
-    const blob = new Blob(task.chunks);
-    this.app.addReceivedFile(task.fileName, task.fileSize, blob);
-    this.app.addToHistory('received', task.fileName, task.fileSize);
-    
-    this.app.updateProgress(fileId, 100, task.fileSize, '已完成');
-    this.app.showToast(`已接收: ${task.fileName}`, 'success');
+    const progressItem = document.getElementById('progress-item-' + fileId);
+    if (progressItem) progressItem.remove();
 
-    this.app.notificationManager.show('收到新文件', {
-      body: `${task.senderName} 发送了 ${task.fileName}`
-    });
-
-    // 清理任务
-    setTimeout(() => this.cleanupTask(fileId), 2000);
+    this.cleanupTask(fileId);
+    this.app.showToast(isReceive ? '已取消接收' : '已取消发送', 'error');
   }
 
   /**
-   * 取消接收
+   * 发送方取消后，接收端清理本地任务
    */
   cancelReceive(fileId) {
     const task = this.transfers.get(fileId);
     if (!task) return;
 
-    this.cleanupTask(fileId);
+    task.status = 'cancelled';
+    if (task.sink) this.cleanupSink(task);
+    task.chunks = [];
+
     const progressItem = document.getElementById('progress-item-' + fileId);
-    if (progressItem) {
-      progressItem.remove();
-    }
+    if (progressItem) progressItem.remove();
+
+    this.cleanupTask(fileId);
   }
 
   /**
@@ -399,23 +1066,20 @@ class FileTransferManager {
    */
   cleanupTask(fileId) {
     const task = this.transfers.get(fileId);
-    if (task) {
-      // 释放大块数据
-      if (task.chunks) {
-        task.chunks = [];
-      }
-      if (task.file) {
-        task.file = null;
-      }
-      this.transfers.delete(fileId);
-    }
+    if (!task) return;
+
+    if (task.sink) this.cleanupSink(task);
+    this.clearSendTimers(task);
+    if (task.chunks) task.chunks = [];
+    if (task.file) task.file = null;
+    this.transfers.delete(fileId);
   }
 
   /**
    * 清理所有任务
    */
   cleanupAll() {
-    for (const fileId of this.transfers.keys()) {
+    for (const fileId of Array.from(this.transfers.keys())) {
       this.cleanupTask(fileId);
     }
   }
@@ -476,19 +1140,31 @@ class ConnectionManager {
    */
   initPeer(customId = null) {
     return new Promise((resolve, reject) => {
-      if (this.peer) {
-        this.peer.destroy();
-      }
+      // 先置空引用再 destroy，避免旧实例的 disconnected/close 事件触发新的重连
+      const oldPeer = this.peer;
+      const oldPending = this.pendingPeer;
+      this.peer = null;
+      this.pendingPeer = null;
+      if (oldPeer) oldPeer.destroy();
+      if (oldPending) oldPending.destroy();
 
-      if (this.pendingPeer) {
-        this.pendingPeer.destroy();
-      }
+      const peer = new Peer(customId, this.peerConfig);
+      this.pendingPeer = peer;
+      let settled = false;
+      let timeoutId = null;
 
-      const config = this.peerConfig;
-      this.pendingPeer = new Peer(customId, config);
+      const clearPendingTimer = () => {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+      };
 
-      this.pendingPeer.on('open', (id) => {
-        this.peer = this.pendingPeer;
+      peer.on('open', (id) => {
+        if (this.pendingPeer !== peer) return;
+        clearPendingTimer();
+        settled = true;
+        this.peer = peer;
         this.pendingPeer = null;
         this.app.peerId = id;
         this.reconnectAttempts = 0;
@@ -496,40 +1172,56 @@ class ConnectionManager {
         resolve(id);
       });
 
-      this.pendingPeer.on('connection', (conn) => {
-        if (this.peer) {
+      peer.on('connection', (conn) => {
+        if (this.peer === peer) {
           this.handleNewConnection(conn);
         }
       });
 
-      this.pendingPeer.on('error', (err) => {
+      peer.on('error', (err) => {
         console.error('Peer error:', err);
-        const fatalTypes = ['unavailable-id', 'invalid-id', 'fatal-id-collision'];
+
+        // 已建立后的 peer 错误交给统一错误处理（网络类错误会触发重连）
+        if (this.peer === peer) {
+          this.handlePeerError(err);
+          return;
+        }
+        if (this.pendingPeer !== peer || settled) return;
+
+        const fatalTypes = ['unavailable-id', 'invalid-id', 'fatal-id-collision', 'invalid-key'];
         if (fatalTypes.includes(err.type)) {
-            this.pendingPeer = null;
-            reject(err);
+          clearPendingTimer();
+          settled = true;
+          this.pendingPeer = null;
+          reject(err);
         } else if (err.type === 'peer-unavailable') {
-            this.pendingPeer = null;
-            reject(new Error('房间不存在或对方已离线'));
+          clearPendingTimer();
+          settled = true;
+          this.pendingPeer = null;
+          reject(new Error('房间不存在或对方已离线'));
         } else {
-            console.warn('Peer init error (will retry via caller):', err.type);
+          console.warn('Peer init error (will retry via caller):', err.type);
         }
       });
 
-      this.pendingPeer.on('disconnected', () => {
+      peer.on('disconnected', () => {
+        if (this.peer !== peer) return;
         console.log('Peer disconnected');
         this.handleDisconnect();
       });
 
-      this.pendingPeer.on('close', () => {
+      peer.on('close', () => {
+        if (this.peer !== peer) return;
         console.log('Peer closed');
         this.stopHeartbeat();
       });
 
-      setTimeout(() => {
-        if (!this.peer && this.pendingPeer) {
-          this.pendingPeer.destroy();
+      // 只清理本次创建的 pendingPeer，旧定时器不能误伤后来新建的 peer
+      timeoutId = setTimeout(() => {
+        if (this.pendingPeer === peer && !this.peer && !settled) {
+          settled = true;
           this.pendingPeer = null;
+          peer.destroy();
           reject(new Error('连接超时，请检查网络后重试'));
         }
       }, 15000);
@@ -565,7 +1257,7 @@ class ConnectionManager {
 
       if (this.app.isHost && conn.peer !== this.app.peerId) {
         // 房主收到新连接
-        const nicknameFromMeta = conn.metadata?.nickname || '匿名';
+        const nicknameFromMeta = this.app.sanitizeNickname(conn.metadata?.nickname);
         if (!this.app.devices[conn.peer]) {
           this.app.devices[conn.peer] = {
             id: conn.peer,
@@ -605,17 +1297,46 @@ class ConnectionManager {
   /**
    * 连接到房间
    */
-  connectToRoom(roomId) {
-    try {
-      const conn = this.peer.connect(roomId, {
-        reliable: true,
-        metadata: { nickname: this.app.nickname }
-      });
-      this.handleNewConnection(conn);
-    } catch (error) {
-      console.error('Failed to connect to room:', error);
-      this.app.showToast('连接房间失败', 'error');
-    }
+  connectToRoom(roomId, timeoutMs = 8000) {
+    return new Promise((resolve) => {
+      if (!this.peer) {
+        resolve(false);
+        return;
+      }
+
+      let conn;
+      try {
+        conn = this.peer.connect(roomId, {
+          reliable: true,
+          metadata: { nickname: this.app.nickname }
+        });
+        this.handleNewConnection(conn);
+      } catch (error) {
+        console.error('Failed to connect to room:', error);
+        this.app.showToast('连接房间失败', 'error');
+        resolve(false);
+        return;
+      }
+
+      if (conn.open) {
+        resolve(true);
+        return;
+      }
+
+      let settled = false;
+      let timer = null;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(ok);
+      };
+
+      conn.on('open', () => finish(true));
+      conn.on('close', () => finish(false));
+      conn.on('error', () => finish(false));
+      timer = setTimeout(() => finish(false), timeoutMs);
+    });
   }
 
   /**
@@ -718,7 +1439,8 @@ class ConnectionManager {
         };
         this.app.ui.renderDevicesList(this.app.devices, this.app.peerId, this.app.isHost);
         await Utils.delay(500);
-        this.connectToRoom(this.app.roomId);
+        const connected = await this.connectToRoom(this.app.roomId);
+        if (!connected) throw new Error('重连房间失败');
       }
       this.isReconnecting = false;
       this.reconnectAttempts = 0;
@@ -769,12 +1491,15 @@ class ConnectionManager {
       }
     });
     this.connections = [];
-    
-    if (this.peer) {
-      this.peer.destroy();
-      this.peer = null;
-    }
-    
+
+    // 先置空再 destroy，防止事件回调触发新一轮重连
+    const peer = this.peer;
+    const pending = this.pendingPeer;
+    this.peer = null;
+    this.pendingPeer = null;
+    if (peer) peer.destroy();
+    if (pending) pending.destroy();
+
     this.reconnectAttempts = 0;
     this.isReconnecting = false;
   }
@@ -1036,13 +1761,14 @@ class UIController {
     
     this.elements.devicesListContent.innerHTML = deviceIds.map((id, index) => {
       const device = devices[id];
-      const icon = device.nickname.includes('手机') ? '📱' : 
-                   device.nickname.includes('电脑') ? '💻' : 
+      const nickname = String(device?.nickname ?? '匿名');
+      const icon = nickname.includes('手机') ? '📱' :
+                   nickname.includes('电脑') ? '💻' :
                    icons[index % icons.length];
       return `
         <div class="device-item">
           <span class="device-icon">${icon}</span>
-          <span class="device-name">${device.nickname}</span>
+          <span class="device-name">${Utils.escapeHtml(nickname)}</span>
           <span class="device-status"></span>
         </div>
       `;
@@ -1065,17 +1791,18 @@ class UIController {
 
     deviceList.innerHTML = deviceIds.map((id, index) => {
       const device = devices[id];
-      const icon = device.nickname.includes('手机') ? '📱' :
-                   device.nickname.includes('电脑') ? '💻' :
+      const nickname = String(device?.nickname ?? '匿名');
+      const icon = nickname.includes('手机') ? '📱' :
+                   nickname.includes('电脑') ? '💻' :
                    icons[index % icons.length];
       const isSelected = selectedTargets.has(id);
 
       return `
-        <div class="target-device-item ${isSelected ? 'selected' : ''}" data-device-id="${id}" data-type="${type}">
+        <div class="target-device-item ${isSelected ? 'selected' : ''}" data-device-id="${Utils.escapeHtml(id)}" data-type="${type}">
           <input type="checkbox" ${isSelected ? 'checked' : ''}>
           <span class="target-device-checkbox"></span>
           <span class="target-device-icon">${icon}</span>
-          <span class="target-device-name">${device.nickname}</span>
+          <span class="target-device-name">${Utils.escapeHtml(nickname)}</span>
         </div>
       `;
     }).join('');
@@ -1107,7 +1834,7 @@ class UIController {
         <div class="file-info">
           <span class="file-icon">${Utils.getFileIcon(file.name)}</span>
           <div class="file-details">
-            <span class="file-name">${file.name}</span>
+            <span class="file-name">${Utils.escapeHtml(file.name)}</span>
             <span class="file-size">${Utils.formatFileSize(file.size)}</span>
           </div>
         </div>
@@ -1118,13 +1845,22 @@ class UIController {
 
   addProgressItem(task) {
     this.elements.progressSection.classList.remove('hidden');
-    
+
+    const existing = document.getElementById('progress-item-' + task.fileId);
+    if (existing) existing.remove();
+
     const progressItem = document.createElement('div');
     progressItem.id = 'progress-item-' + task.fileId;
     progressItem.className = 'progress-item';
+    progressItem.dataset.fileId = task.fileId;
+    const canPause = task.direction !== 'receive';
+    const safeFileId = Utils.escapeHtml(task.fileId);
+    const pauseButton = canPause
+      ? `<button class="btn-pause" data-action="pause" data-id="${safeFileId}">⏸️ 暂停</button>`
+      : '';
     progressItem.innerHTML = `
       <div class="progress-header">
-        <span class="progress-name">${task.fileName}</span>
+        <span class="progress-name">${Utils.escapeHtml(task.fileName)}</span>
         <span class="progress-status">准备中...</span>
       </div>
       <div class="progress-bar-container">
@@ -1135,8 +1871,8 @@ class UIController {
         <span>0 B / ${Utils.formatFileSize(task.fileSize)}</span>
       </div>
       <div class="progress-actions">
-        <button class="btn-pause" data-action="pause" data-id="${task.fileId}">⏸️ 暂停</button>
-        <button class="btn-cancel" data-action="cancel" data-id="${task.fileId}">❌ 取消</button>
+        ${pauseButton}
+        <button class="btn-cancel" data-action="cancel" data-id="${safeFileId}">❌ 取消</button>
       </div>
     `;
 
@@ -1204,8 +1940,8 @@ class UIController {
     }
 
     this.elements.messagesList.innerHTML = messages.map(msg => `
-      <div class="message-item ${msg.type}">
-        <div class="message-sender">${msg.sender} · ${msg.time}</div>
+      <div class="message-item ${Utils.escapeHtml(msg.type)}">
+        <div class="message-sender">${Utils.escapeHtml(msg.sender)} · ${Utils.escapeHtml(msg.time)}</div>
         <div class="message-content">${Utils.escapeHtml(msg.content)}</div>
       </div>
     `).join('');
@@ -1233,7 +1969,7 @@ class UIController {
         <div class="file-info">
           <span class="file-icon">${Utils.getFileIcon(file.name)}</span>
           <div class="file-details">
-            <span class="file-name">${file.name}</span>
+            <span class="file-name">${Utils.escapeHtml(file.name)}</span>
             <span class="file-size">${Utils.formatFileSize(file.size)}</span>
           </div>
         </div>
@@ -1256,8 +1992,8 @@ class UIController {
     this.elements.transferHistory.innerHTML = history.map(item => `
       <div class="history-item">
         <div class="history-info">
-          <span class="history-type ${item.type}">${item.type === 'sent' ? '发送' : '接收'}</span>
-          <span class="history-name">${item.name}</span>
+          <span class="history-type ${Utils.escapeHtml(item.type)}">${item.type === 'sent' ? '发送' : '接收'}</span>
+          <span class="history-name">${Utils.escapeHtml(item.name)}</span>
         </div>
         <span class="history-size">${Utils.formatFileSize(item.size)}</span>
       </div>
@@ -1300,7 +2036,7 @@ class FileTransferApp {
     this.peerId = null;
     this.nickname = localStorage.getItem('nickname') || '匿名';
     this.isHost = false;
-    this.devices = {};
+    this.devices = Object.create(null);
     this.pendingConnections = new Set();
     
     // 数据存储
@@ -1324,9 +2060,6 @@ class FileTransferApp {
     this.loadNickname();
     this.ui.renderReceivedFiles(this.receivedFiles);
     this.initPageVisibilityListener();
-    
-    // 请求通知权限
-    this.notificationManager.requestPermission();
   }
 
   loadNickname() {
@@ -1359,6 +2092,7 @@ class FileTransferApp {
   }
 
   async createRoom() {
+    this.notificationManager.requestPermission();
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         this.roomId = this.generateRoomId();
@@ -1406,9 +2140,10 @@ class FileTransferApp {
   }
 
   async joinRoom() {
+    this.notificationManager.requestPermission();
     const inputRoomId = this.ui.elements.roomIdInput.value.trim();
-    if (!inputRoomId) {
-      this.ui.showToast('请输入房间号后四位', 'error');
+    if (!/^\d{4}$/.test(inputRoomId)) {
+      this.ui.showToast('请输入 4 位数字房间号', 'error');
       return;
     }
 
@@ -1438,7 +2173,10 @@ class FileTransferApp {
         };
         this.ui.renderDevicesList(this.devices, this.peerId, this.isHost);
         
-        setTimeout(() => this.connectionManager.connectToRoom(this.roomId), 500);
+        const connected = await this.connectionManager.connectToRoom(this.roomId);
+        if (!connected) {
+          throw new Error('房间不存在或对方已离线');
+        }
         return;
       } catch (error) {
         console.error('Failed to join room (attempt ' + (attempt + 1) + '/3):', error);
@@ -1457,10 +2195,11 @@ class FileTransferApp {
   disconnect() {
     this.connectionManager.disconnectAll();
     this.fileTransfer.cleanupAll();
+    this.ui.clearProgressList();
 
     this.roomId = null;
     this.isHost = false;
-    this.devices = {};
+    this.devices = Object.create(null);
     this.filesToSend = [];
     this.selectedFileTargets.clear();
     this.selectedMessageTargets.clear();
@@ -1559,6 +2298,7 @@ class FileTransferApp {
     }
 
     this.connectionManager.connections = this.connectionManager.connections.filter(c => c.peer !== deviceId);
+    this.fileTransfer.handlePeerDisconnected(deviceId);
 
     const otherDevicesCount = Object.keys(this.devices).length - 1;
     if (otherDevicesCount > 0) {
@@ -1736,7 +2476,7 @@ class FileTransferApp {
       return;
     }
 
-    this.ui.clearProgressList();
+    this.clearProgress();
     
     const targets = isSpecificTarget ? this.selectedFileTargets : null;
 
@@ -1751,7 +2491,18 @@ class FileTransferApp {
   }
 
   clearProgress() {
-    this.ui.clearProgressList();
+    const progressList = this.ui.elements.progressList;
+    const progressSection = this.ui.elements.progressSection;
+    Array.from(progressList.children).forEach(item => {
+      const fileId = item.dataset.fileId || item.id.replace('progress-item-', '');
+      const task = this.fileTransfer.transfers.get(fileId);
+      if (!task || ['completed', 'cancelled', 'error'].includes(task.status)) {
+        item.remove();
+      }
+    });
+    if (progressList.children.length === 0) {
+      progressSection.classList.add('hidden');
+    }
   }
 
   sendMessage() {
@@ -1797,15 +2548,19 @@ class FileTransferApp {
   }
 
   handleData(data, conn) {
+    if (!data || typeof data !== 'object' || typeof data.type !== 'string' || !conn) return;
+
     if (data.type === 'heartbeat') {
       return;
     } else if (data.type === 'nickname') {
+      if (typeof data.nickname !== 'string') return;
+      const nickname = this.sanitizeNickname(data.nickname);
       this.pendingConnections.delete(conn.peer);
 
       const wasNewDevice = !this.devices[conn.peer];
       this.devices[conn.peer] = {
         id: conn.peer,
-        nickname: data.nickname,
+        nickname,
         joinedAt: this.devices[conn.peer]?.joinedAt || Date.now()
       };
       this.ui.renderDevicesList(this.devices, this.peerId, this.isHost);
@@ -1817,9 +2572,9 @@ class FileTransferApp {
       }
 
       if (wasNewDevice) {
-        this.ui.showToast(`${data.nickname} 加入了房间`, 'success');
+        this.ui.showToast(`${nickname} 加入了房间`, 'success');
         if (this.isHost) {
-          setTimeout(() => this.broadcastNewDevice(conn.peer, data.nickname), 500);
+          setTimeout(() => this.broadcastNewDevice(conn.peer, nickname), 500);
         }
       }
     } else if (data.type === 'request-devices') {
@@ -1836,12 +2591,13 @@ class FileTransferApp {
         });
       }
     } else if (data.type === 'devices-list') {
-      if (data.devices && Array.isArray(data.devices)) {
+      if (Array.isArray(data.devices)) {
         data.devices.forEach(dev => {
+          if (!dev || !Utils.isValidDeviceId(dev.deviceId)) return;
           if (dev.deviceId !== this.peerId && !this.devices[dev.deviceId]) {
             this.devices[dev.deviceId] = {
               id: dev.deviceId,
-              nickname: dev.nickname,
+              nickname: this.sanitizeNickname(dev.nickname),
               joinedAt: Date.now()
             };
           }
@@ -1855,84 +2611,83 @@ class FileTransferApp {
     } else if (data.type === 'new-device') {
       this.handleNewDevice(data);
     } else if (data.type === 'device-left') {
-      if (this.devices[data.deviceId]) {
+      if (Utils.isValidDeviceId(data.deviceId) && this.devices[data.deviceId]) {
+        const nickname = this.devices[data.deviceId].nickname;
         delete this.devices[data.deviceId];
         this.ui.renderDevicesList(this.devices, this.peerId, this.isHost);
         this.refreshTargetDeviceLists();
-        this.ui.showToast(`${data.nickname} 已离开`, 'success');
+        this.ui.showToast(`${nickname} 已离开`, 'success');
       }
-      this.connectionManager.connections = this.connectionManager.connections.filter(c => c.peer !== data.deviceId);
+      this.connectionManager.connections = this.connectionManager.connections
+        .filter(c => c.peer !== data.deviceId);
       const otherDevicesCount = Object.keys(this.devices).length - 1;
       if (otherDevicesCount <= 0) {
         this.ui.updateConnectionStatus('waiting', '等待连接');
       }
     } else if (data.type === 'file-meta') {
-      // meta 阶段预判：超过接收上限直接拒绝并回执，避免白收一半再丢弃
-      if (data.fileSize > this.fileTransfer.MAX_MEMORY_SIZE) {
-        conn.send({
-          type: 'file-rejected',
-          fileId: data.fileId,
-          fileName: data.fileName,
-          reason: 'too-large'
-        });
-        this.ui.showToast(
-          `拒绝接收 ${data.fileName}：超过 ${Utils.formatFileSize(this.fileTransfer.MAX_MEMORY_SIZE)} 上限`,
-          'error'
-        );
-        return;
-      }
-      const task = this.fileTransfer.createReceiveTask(
-        data.fileId,
-        data.fileName,
-        data.fileSize,
-        data.totalChunks,
-        data.senderName
-      );
-      this.ui.addProgressItem(task);
-      this.ui.showToast(`接收文件: ${data.fileName}`, 'success');
+      this.fileTransfer.handleFileMeta(data, conn).catch(error => {
+        console.error('handleFileMeta failed:', error);
+      });
+    } else if (data.type === 'file-ready') {
+      this.fileTransfer.handleReady(data.fileId, conn.peer);
+    } else if (data.type === 'file-ack') {
+      this.fileTransfer.handleAck(data.fileId, conn.peer, data.receivedChunks);
     } else if (data.type === 'file-rejected') {
-      const task = this.fileTransfer.transfers.get(data.fileId);
-      if (task && (task.status === 'sending' || task.status === 'paused')) {
-        this.ui.updateProgress(data.fileId, task.progress, task.sentBytes, '对方超限，已拒绝');
-        this.ui.showToast(
-          `${data.fileName} 被对方拒绝：超过 ${Utils.formatFileSize(this.fileTransfer.MAX_MEMORY_SIZE)} 接收上限`,
-          'error'
-        );
-      }
+      this.fileTransfer.handleRejected(data.fileId, conn.peer, data);
+    } else if (data.type === 'file-received') {
+      this.fileTransfer.handleDelivered(data.fileId, conn.peer);
+    } else if (data.type === 'file-failed') {
+      this.fileTransfer.handleFailed(data.fileId, conn.peer, data.reason);
     } else if (data.type === 'file-chunk') {
-      this.fileTransfer.handleChunk(data.fileId, data.chunk, data.chunkIndex, data.totalChunks);
+      this.fileTransfer.handleChunk(data.fileId, data.chunk, data.chunkIndex, data.totalChunks, conn.peer);
     } else if (data.type === 'file-complete') {
-      this.fileTransfer.completeReceive(data.fileId);
+      this.fileTransfer.completeReceive(data.fileId, conn.peer)
+        .catch(error => console.error('completeReceive failed:', error));
     } else if (data.type === 'file-cancelled') {
-      this.fileTransfer.cancelReceive(data.fileId);
-      this.ui.showToast(`发送方取消了: ${data.fileName}`, 'error');
+      this.fileTransfer.handleCancelled(data.fileId, conn.peer);
     } else if (data.type === 'message') {
-      this.addMessage(data.content, data.senderName, 'received', data.time);
-      
+      if (typeof data.content !== 'string') return;
+      const content = data.content.slice(0, 10000);
+      const senderName = typeof data.senderName === 'string'
+        ? data.senderName.slice(0, 40)
+        : '匿名';
+      const time = typeof data.time === 'string' ? data.time.slice(0, 20) : '';
+      this.addMessage(content, senderName, 'received', time);
+
       this.notificationManager.show('收到新消息', {
-        body: `${data.senderName}: ${data.content.substring(0, 50)}${data.content.length > 50 ? '...' : ''}`
+        body: `${senderName}: ${content.substring(0, 50)}${content.length > 50 ? '...' : ''}`
       });
     }
   }
 
+  sanitizeNickname(value) {
+    if (typeof value !== 'string') return '匿名';
+    const nickname = value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 40);
+    return nickname || '匿名';
+  }
+
   handleNewDevice(data) {
+    if (!data || !Utils.isValidDeviceId(data.deviceId)) return;
+    const nickname = this.sanitizeNickname(data.nickname);
+
     if (!this.devices[data.deviceId]) {
       this.devices[data.deviceId] = {
         id: data.deviceId,
-        nickname: data.nickname,
+        nickname,
         joinedAt: Date.now()
       };
       this.ui.renderDevicesList(this.devices, this.peerId, this.isHost);
       this.refreshTargetDeviceLists();
-      this.ui.showToast(`${data.nickname} 加入了房间`, 'success');
+      this.ui.showToast(`${nickname} 加入了房间`, 'success');
     }
 
-    if (data.existingDevices && Array.isArray(data.existingDevices)) {
+    if (Array.isArray(data.existingDevices)) {
       data.existingDevices.forEach(dev => {
+        if (!dev || !Utils.isValidDeviceId(dev.deviceId)) return;
         if (!this.devices[dev.deviceId] && dev.deviceId !== this.peerId) {
           this.devices[dev.deviceId] = {
             id: dev.deviceId,
-            nickname: dev.nickname,
+            nickname: this.sanitizeNickname(dev.nickname),
             joinedAt: Date.now()
           };
         }
