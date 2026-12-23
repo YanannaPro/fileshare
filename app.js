@@ -1,6 +1,6 @@
 /**
  * 发个东西 - P2P 文件传输工具
- * 版本 v1.5.0
+ * 版本 v1.4.1
  * 包含：XSS 防护、断点安全的暂停/继续、分块回执与流控、OPFS 大文件流式接收、
  *       错误处理、重连机制、浏览器通知
  */
@@ -142,10 +142,9 @@ class FileTransferManager {
     // 无 OPFS 时走内存 Blob 回退，保留 1GB 上限；支持 OPFS 时按磁盘流式接收
     this.MAX_MEMORY_SIZE = 1024 * 1024 * 1024;
     this.MAX_STREAM_FILE_SIZE = 32 * 1024 * 1024 * 1024;
-    this.WINDOW_BYTES = 12 * 1024 * 1024; // 每个接收方最多 12MB 未确认
+    this.WINDOW_CHUNKS = 16; // 每个接收方最多 16 块（4MB）未确认，避免灌爆 DataChannel
     this.ACK_INTERVAL = 8; // 接收方每写入 8 块（2MB）回执一次
-    this.BUFFER_HIGH_WATER = 12 * 1024 * 1024; // dataChannel.bufferedAmount 高水位
-    this.BUFFER_LOW_WATER = 6 * 1024 * 1024; // 降到低水位后再继续发送
+    this.MAX_QUEUED_MESSAGES = 64; // PeerJS 内部发送队列保护
     this.READY_TIMEOUT = 15000;
     this.ACK_TIMEOUT = 60000;
     this.DONE_TIMEOUT = 120000;
@@ -334,7 +333,7 @@ class FileTransferManager {
 
     task.status = 'waiting';
     for (const peerId of recipientIds) {
-      task.recipients.set(peerId, { state: 'waiting', acked: 0, reason: null, bufferBlocked: false });
+      task.recipients.set(peerId, { state: 'waiting', acked: 0, reason: null });
     }
     task.lastTransferAt = Date.now();
 
@@ -524,8 +523,7 @@ class FileTransferManager {
   }
 
   /**
-   * 等待发送窗口：窗口按“接收方已回执的分块数”计算，
-   * 同时用 dataChannel.bufferedAmount 做高低水位背压。
+   * 等待发送窗口：窗口按“接收方已回执的分块数”计算，同时在 peer 内部队列过长时等待。
    */
   async waitForSendWindow(task, generation) {
     while (task.status === 'sending' && task.generation === generation) {
@@ -535,7 +533,6 @@ class FileTransferManager {
         return false;
       }
 
-      const windowChunks = Math.max(1, Math.ceil(this.WINDOW_BYTES / task.chunkSize));
       let blocked = false;
       for (const peerId of activeIds) {
         const conn = this.getConnection(peerId);
@@ -545,19 +542,8 @@ class FileTransferManager {
           continue;
         }
         const recipient = task.recipients.get(peerId);
-        if (task.currentChunk >= recipient.acked + windowChunks) blocked = true;
-
-        const dataChannel = conn.dataChannel;
-        const buffered = dataChannel && typeof dataChannel.bufferedAmount === 'number'
-          ? dataChannel.bufferedAmount
-          : 0;
-        if (recipient.bufferBlocked) {
-          if (buffered <= this.BUFFER_LOW_WATER) recipient.bufferBlocked = false;
-          else blocked = true;
-        } else if (buffered > this.BUFFER_HIGH_WATER) {
-          recipient.bufferBlocked = true;
-          blocked = true;
-        }
+        if (task.currentChunk >= recipient.acked + this.WINDOW_CHUNKS) blocked = true;
+        if (typeof conn.bufferSize === 'number' && conn.bufferSize > this.MAX_QUEUED_MESSAGES) blocked = true;
       }
 
       if (this.getActiveRecipientIds(task).length === 0) {
@@ -1354,32 +1340,20 @@ class ConnectionManager {
    * - 控制消息用 JSON 字符串发送；
    * - file-chunk 先发一条 JSON 头（声明下一帧是二进制），紧接着直接发原始 ArrayBuffer。
    * 同一条 DataChannel 保序，因此下一帧一定是本块的二进制数据。
-   * raw 连接直接调用 dataChannel.send，绕过 PeerJS 内部的 8MB 缓冲阈值，
-   * 这样应用层 12MB 窗口才能真正生效。
    */
   installWireProtocol(conn) {
     if (!conn || typeof conn.send !== 'function' || conn.__fileshareWire) return;
     conn.__fileshareWire = true;
     const originalSend = conn.send.bind(conn);
 
-    const sendPayload = (payload) => {
-      const dataChannel = conn.dataChannel;
-      if (conn.serialization === 'raw' && dataChannel &&
-          dataChannel.readyState === 'open' && typeof dataChannel.send === 'function') {
-        dataChannel.send(payload);
-        return;
-      }
-      return originalSend(payload);
-    };
-
     conn.send = (message) => {
       if (message && message.type === 'file-chunk' && message.chunk != null) {
         const { chunk, ...header } = message;
-        sendPayload(JSON.stringify({ ...header, chunkNext: true }));
-        sendPayload(chunk);
+        originalSend(JSON.stringify({ ...header, chunkNext: true }));
+        originalSend(chunk);
         return;
       }
-      return sendPayload(typeof message === 'string' ? message : JSON.stringify(message));
+      return originalSend(typeof message === 'string' ? message : JSON.stringify(message));
     };
   }
 
